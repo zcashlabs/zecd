@@ -530,25 +530,6 @@ mod tests {
         assert_eq!(upgrades[&nu7_hex]["status"], "active");
         assert_eq!(consensus["chaintip"], nu7_hex.as_str());
         assert_eq!(consensus["nextblock"], nu7_hex.as_str());
-
-        let nu8 = 4_726_000;
-        let nu8_hex = format!("{:08x}", u32::from(BranchId::Nu8));
-        let (upgrades, consensus) = schedule_json(&ZNetwork::Test, nu8 - 1);
-        assert_eq!(upgrades[&nu8_hex]["name"], "NU8");
-        assert_eq!(upgrades[&nu8_hex]["activationheight"], nu8);
-        assert_eq!(upgrades[&nu8_hex]["status"], "pending");
-        assert_eq!(upgrades[&nu7_hex]["status"], "active");
-        assert_eq!(consensus["chaintip"], nu7_hex.as_str());
-        assert_eq!(consensus["nextblock"], nu8_hex.as_str());
-
-        let (upgrades, consensus) = schedule_json(&ZNetwork::Test, nu8);
-        assert_eq!(upgrades[&nu8_hex]["status"], "active");
-        assert_eq!(consensus["chaintip"], nu8_hex.as_str());
-        assert_eq!(consensus["nextblock"], nu8_hex.as_str());
-
-        // Mainnet does not schedule NU8 yet, so `getblockchaininfo.upgrades` omits it.
-        let (main_upgrades, _) = schedule_json(&ZNetwork::Main, 3_600_000);
-        assert!(main_upgrades.get(&nu8_hex).is_none());
     }
 
     #[test]

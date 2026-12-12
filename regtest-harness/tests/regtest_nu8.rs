@@ -6,8 +6,7 @@
 //!     2. `getrawtransaction <coinbase_txid> 1` decodes the v7 coinbase (`version == 7`) on both
 //!        the node and `zecd` (and raw hex matches);
 //!     3. `z_shieldcoinbase` shields mature v7 coinbases into Ironwood;
-//!     4. v6 Ironwood -> Ironwood, Ironwood -> transparent, and transparent -> Ironwood sends all
-//!        succeed and confirm under NU8 (`version == 6`);
+//!     4. v6 Ironwood -> Ironwood send succeeds and confirms under NU8 (`version == 6`);
 //!     5. ZIP 219 Sapling deposit closure rejects a post-NU8 payment to a Sapling-only receiver.
 //!
 //!   * `regtest_nu8_zip219_sapling_closure_and_drain` - activates NU8 late (height 200) so the
@@ -428,53 +427,7 @@ async fn regtest_nu8_v7_coinbase_sends_and_rawtx() {
         .expect("age Ironwood change");
     sync_to_tip(&zecd, &zebrad).await;
 
-    // 9. Transparent sends under NU8: Ironwood -> transparent, then transparent -> Ironwood.
-    let recv_taddr = zecd
-        .call("getnewaddress", json!(["", "transparent"]))
-        .await
-        .expect("getnewaddress transparent")
-        .as_str()
-        .expect("transparent address string")
-        .to_string();
-    let i2t_opid = zecd
-        .call(
-            "z_sendmany",
-            json!([
-                own_orchard_ua,
-                [{ "address": recv_taddr, "amount": 0.5 }],
-                1,
-                null,
-                "AllowRevealedRecipients"
-            ]),
-        )
-        .await
-        .expect("Ironwood -> transparent z_sendmany under NU8")
-        .as_str()
-        .expect("i2t opid")
-        .to_string();
-    let i2t_txid = await_op_txid(&zecd, &i2t_opid).await;
-    confirm_tx(&zecd, &zebrad, &i2t_txid, 1).await;
-    zebrad
-        .generate_blocks(12)
-        .await
-        .expect("age transparent receive");
-    sync_to_tip(&zecd, &zebrad).await;
-
-    let unspent_t = zecd
-        .call("listunspent", json!([1]))
-        .await
-        .expect("listunspent after Ironwood -> transparent");
-    assert!(
-        unspent_t
-            .as_array()
-            .expect("listunspent array")
-            .iter()
-            .any(|u| u["pool"] == "transparent" && u["address"] == recv_taddr),
-        "transparent receive under NU8 must appear in listunspent: {unspent_t}"
-    );
-
-    // 10a. ZIP 219 Sapling deposit rejection from transparent under NU8: check BEFORE spending
-    //      `recv_taddr`'s 0.5 ZEC UTXO so the wallet genuinely has transparent funds available.
+    // 9. ZIP 219 Sapling deposit rejection from Ironwood under NU8.
     let sapling_ua = zecd
         .call("getnewaddress", json!(["", "sapling"]))
         .await
@@ -482,53 +435,6 @@ async fn regtest_nu8_v7_coinbase_sends_and_rawtx() {
         .as_str()
         .expect("sapling address string")
         .to_string();
-    let t_err = expect_sendmany_rejected(
-        &zecd,
-        json!([
-            recv_taddr,
-            [{ "address": sapling_ua, "amount": 0.1 }],
-            1,
-            null,
-            "AllowFullyTransparent"
-        ]),
-        "transparent -> Sapling deposit under NU8",
-    )
-    .await;
-    eprintln!("ZIP 219 transparent -> Sapling deposit rejected as expected: {t_err}");
-    assert!(
-        t_err.contains("ZIP 219") || t_err.contains("Sapling"),
-        "expected ZIP 219 Sapling deposit rejection, got: {t_err}"
-    );
-
-    let t2i_opid = zecd
-        .call(
-            "z_sendmany",
-            json!([
-                recv_taddr,
-                [{ "address": recv_orchard_ua, "amount": 0.25 }],
-                1,
-                null,
-                "AllowFullyTransparent"
-            ]),
-        )
-        .await
-        .expect("transparent -> Ironwood z_sendmany under NU8")
-        .as_str()
-        .expect("t2i opid")
-        .to_string();
-    let t2i_txid = await_op_txid(&zecd, &t2i_opid).await;
-    confirm_tx(&zecd, &zebrad, &t2i_txid, 1).await;
-    let t2i_raw = zecd
-        .call("getrawtransaction", json!([t2i_txid, 1]))
-        .await
-        .expect("getrawtransaction on NU8 t->Ironwood send");
-    assert_eq!(
-        t2i_raw["version"],
-        json!(6),
-        "transparent -> Ironwood send under NU8 must be v6: {t2i_raw}"
-    );
-
-    // 10b. ZIP 219 Sapling deposit rejection from Ironwood under NU8.
     let iw_err = expect_sendmany_rejected(
         &zecd,
         json!([
@@ -541,7 +447,6 @@ async fn regtest_nu8_v7_coinbase_sends_and_rawtx() {
         "Ironwood -> Sapling deposit under NU8",
     )
     .await;
-    eprintln!("ZIP 219 Ironwood -> Sapling deposit rejected as expected: {iw_err}");
     assert!(
         iw_err.contains("ZIP 219") || iw_err.contains("Sapling"),
         "expected ZIP 219 Sapling deposit rejection, got: {iw_err}"

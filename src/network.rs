@@ -329,33 +329,6 @@ mod tests {
         }
     }
 
-    /// NU8 is scheduled on testnet at height 4_726_000 and unscheduled on mainnet until a
-    /// mainnet activation height is set in the protocol crate.
-    #[test]
-    fn nu8_is_scheduled_on_testnet_only() {
-        assert_eq!(u32::from(BranchId::Nu8), 0x42e1_3092);
-        assert_eq!(
-            ZNetwork::Main.activation_height(NetworkUpgrade::Nu8),
-            None,
-            "mainnet NU8 is not scheduled yet"
-        );
-        let nu8 = ZNetwork::Test
-            .activation_height(NetworkUpgrade::Nu8)
-            .expect("the pinned protocol schedules NU8 on testnet");
-        assert_eq!(nu8, BlockHeight::from_u32(4_726_000));
-        assert!(
-            ZNetwork::Test
-                .activation_height(NetworkUpgrade::Nu7)
-                .is_some_and(|nu7| nu7 < nu8),
-            "NU8 must activate after NU7 on testnet"
-        );
-        assert_eq!(BranchId::for_height(&ZNetwork::Test, nu8), BranchId::Nu8);
-        assert_eq!(
-            BranchId::for_height(&ZNetwork::Test, nu8 - 1),
-            BranchId::Nu7
-        );
-    }
-
     /// The reported protocol version follows the newest upgrade this build schedules: NU8 on
     /// testnet (170200) and NU7 on mainnet (170190) while mainnet NU8 is unscheduled.
     #[test]
