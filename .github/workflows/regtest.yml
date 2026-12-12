@@ -28,19 +28,26 @@ name: Regtest E2E
 # ironwood bundle. NU7 (testnet 4,465,026; mainnet 3,543,405) is activated the same way, at
 # REGTEST_NU7_HEIGHT (12), which the harness writes into the node config and the zecd under test
 # and the funder both read as ZECD_REGTEST_NU7_HEIGHT - so every funded flow also runs under the
-# NU7 rules (the NU7 consensus branch, the 120-block expiry, ZIP 218's shielded budget). `regtest_ironwood` runs alongside the rest as one more test binary; it holds only
-# the assertions the other flows can't imply (input/change pool pinning and the librustzcash#2554
-# anchor-retention guard). There is no separate ironwood CI tier.
+# NU7 rules (the NU7 consensus branch, the 120-block expiry, ZIP 218's shielded budget). NU8
+# (testnet 4,726,000; mainnet unscheduled) is exercised by the dedicated `regtest_nu8` binary
+# (early activation at REGTEST_NU8_HEIGHT=16 for v7 coinbase + z_shieldcoinbase + v6 Ironwood &
+# transparent sends + v7 getrawtransaction, and late activation at 200 for ZIP 219 Sapling closure
+# & drain) using the built zecd as funder; the shared funded tier stays on NU7 until a post-NU8
+# zecd release can replace ZECD_FUNDER_IMAGE and Sapling-deposit tests (`regtest_sapling`,
+# `regtest_ironwood_sapling_send`) are migrated for post-NU8 mainnet. `regtest_ironwood` runs
+# alongside the rest as one more test binary; it holds only the assertions the other flows can't
+# imply (input/change pool pinning and the librustzcash#2554 anchor-retention guard). There is no
+# separate ironwood CI tier.
 
 on:
   workflow_dispatch:
     inputs:
       zebra-image:
-        description: "zfnd/zebra image tag to test against (e.g. 7.0.0, latest)"
+        description: "zfnd/zebra image tag to test against (e.g. 8.0.0-rc.1, latest)"
         required: false
         default: ""
       zakura-image:
-        description: "zakuracore/zakura image tag to test against (e.g. 1.8.8, latest)"
+        description: "zakuracore/zakura image tag to test against (e.g. 1.9.3, latest)"
         required: false
         default: ""
       stress:
@@ -94,11 +101,12 @@ on:
 # and a manual dispatch can name any tag. Bumping a node = changing its one value here (the harness
 # drives the node purely over JSON-RPC, so nothing else needs to move in lockstep).
 #
-# Both pins follow NU7 on mainnet: zebra 7.0.0 is the release that scheduled it, and zakura 1.8.8
-# is the current release of the line that did (1.7.0; the harness drives either over JSON-RPC
-# alone). 1.8.8's default build leaves out Sprout verification (the `sprout` cargo feature),
-# which a regtest chain never needs: it has no JoinSplits. The regtest chain activates NU7 too (REGTEST_NU7_HEIGHT below), so every PR runs against
-# the consensus rules, config validation and RPC surface the network now requires.
+# Both pins carry NU8 support (accepting the `"NU8"` activation-height key, ZIP 248 v7 coinbases,
+# and ZIP 219 Sapling deposit closure): zebra 8.0.0-rc.1 and zakura 1.9.3 (both pinned to Zakura
+# Common 7.0.0-alpha.8 / NU8 testnet height 4,726,000). The shared funded tier keeps NU7 active
+# (`REGTEST_NU7_HEIGHT`) so the pinned 0.9.0-rc2 cross-version funder and Sapling-deposit suites
+# stay valid while `regtest_nu8` activates NU8 at `REGTEST_NU8_HEIGHT` (16) and at 200 on both
+# node legs.
 #
 # IMPORTANT: no workflow env var may start with `ZEBRA_` or `ZAKURA_` - zebrad/zakurad parse
 # such-prefixed environment variables as config overrides and exit with "unknown field" on ones
@@ -106,14 +114,19 @@ on:
 # second line of defence.) NB `ZEBRAD_*`/`ZAKURAD_*` (with the trailing D) are safe - the prefix
 # match requires the underscore right after `ZEBRA`/`ZAKURA`.
 env:
-  ZEBRAD_IMAGE_PINNED: "7.0.0"
-  ZAKURAD_IMAGE_PINNED: "1.8.8"
+  ZEBRAD_IMAGE_PINNED: "8.0.0-rc.1"
+  ZAKURAD_IMAGE_PINNED: "1.9.3"
   # The regtest NU7 activation height: above NU6.3's 8 and a multiple of 3, as ZIP 259 requires
   # of every NU7 activation height. Passed to each step that starts a regtest stack as
   # ZECD_REGTEST_NU7_HEIGHT, and part of the chain-snapshot cache key. Named without the `ZECD_`
   # prefix so it reaches only the steps that ask for it: `network::regtest()` refuses an NU7
   # height without an NU6.3 one, and not every step sets both.
   REGTEST_NU7_HEIGHT: "12"
+  # The regtest NU8 activation height: above NU7's 12. Used by `regtest_nu8` (the shared funded
+  # tier does NOT set ZECD_REGTEST_NU8_HEIGHT globally yet because the pinned 0.9.0-rc2 funder
+  # predates NU8/v7 coinbases, and `regtest_sapling` / `regtest_ironwood_sapling_send` deposit to
+  # Sapling past block 138, which ZIP 219 forbids once NU8 is active).
+  REGTEST_NU8_HEIGHT: "16"
   # The funding wallet is a *released* zecd, from its own digest-pinned GHCR image. Running a
   # release rather than the build under test keeps the two sides of every funded test independent -
   # a regression on this branch cannot mask itself by being present in both the wallet under test
@@ -156,7 +169,7 @@ env:
   # The harness --test targets for the standard (zecd) suite. Both node legs (zebra and zakura)
   # run this full list; only the zecd-lwd leg overrides it with its own subset (see the matrix
   # `include` below). Extended/stress tests skip in seconds unless their gate is set.
-  HARNESS_TESTS: "--test regtest_e2e --test regtest_binding --test regtest_migration --test regtest_funded --test regtest_ironwood --test regtest_orchard_v2_spend --test regtest_sapling --test regtest_transparent --test regtest_transparent_t2t --test regtest_transparent_gap --test regtest_transparent_offline_restore --test regtest_transparent_preexpose_responsive --test regtest_transparent_recovery_window --test regtest_shielding --test regtest_mergetoaddress --test regtest_coinbase --test regtest_hang --test regtest_stale_node --test regtest_reorg --test regtest_multiwallet --test regtest_restore --test regtest_watchonly --test regtest_fleet --test regtest_stress_notes"
+  HARNESS_TESTS: "--test regtest_e2e --test regtest_binding --test regtest_migration --test regtest_funded --test regtest_ironwood --test regtest_nu8 --test regtest_orchard_v2_spend --test regtest_sapling --test regtest_transparent --test regtest_transparent_t2t --test regtest_transparent_gap --test regtest_transparent_offline_restore --test regtest_transparent_preexpose_responsive --test regtest_transparent_recovery_window --test regtest_shielding --test regtest_mergetoaddress --test regtest_coinbase --test regtest_hang --test regtest_stale_node --test regtest_reorg --test regtest_multiwallet --test regtest_restore --test regtest_watchonly --test regtest_fleet --test regtest_stress_notes"
 
 concurrency:
   group: regtest-${{ github.event_name }}-${{ github.ref }}
