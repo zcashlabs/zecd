@@ -51,14 +51,38 @@ pub fn has_shielded_receiver(addr: &Address) -> bool {
     addr.can_receive_as(PoolType::SAPLING) || addr.can_receive_as(PoolType::ORCHARD)
 }
 
+/// Whether `addr` is a Unified Address whose only payable receiver is post-quantum transparent
+/// (no shielded receiver and no legacy transparent receiver). zecd does not yet construct PQ
+/// transparent outputs, so sending or merging to such an address is refused up front with `-8`.
+pub fn is_pq_transparent_only(addr: &Address) -> bool {
+    matches!(
+        addr,
+        Address::Unified(ua)
+            if ua.has_pq_transparent() && !has_shielded_receiver(addr) && ua.transparent().is_none()
+    )
+}
+
+/// Whether `addr` is a Unified Address carrying ZIP 316 Revision 2 expiry metadata
+/// (`expiry_height` or `expiry_time`), which neither `zcash_client_backend` proposals nor zecd's
+/// transparent builder support yet.
+pub fn has_expiry_metadata(addr: &Address) -> bool {
+    matches!(
+        addr,
+        Address::Unified(ua) if ua.expiry_height().is_some() || ua.expiry_time().is_some()
+    )
+}
+
 /// The pools a (network-checked) address can receive into, in canonical order. For a unified
 /// address this enumerates its receivers - so a `u1...` reveals whether it carries transparent,
-/// Sapling, and/or Orchard receivers; a bare t-addr is `["transparent"]`, a bare Sapling
-/// address `["sapling"]`.
+/// post-quantum transparent, Sapling, and/or Orchard receivers; a bare t-addr is `["transparent"]`,
+/// a bare Sapling address `["sapling"]`.
 pub fn receiver_types_of(addr: &Address) -> Vec<&'static str> {
     let mut types = Vec::new();
     if addr.can_receive_as(PoolType::Transparent) {
         types.push("transparent");
+    }
+    if matches!(addr, Address::Unified(ua) if ua.has_pq_transparent()) {
+        types.push("pq_transparent");
     }
     if addr.can_receive_as(PoolType::SAPLING) {
         types.push("sapling");
@@ -229,6 +253,10 @@ pub fn unified_receivers<P: Parameters>(
             TransparentAddress::ScriptHash(_) => "p2sh",
         };
         out.push((kind, t.encode(params)));
+    }
+    if let Some((scheme, commitment)) = ua.pq_transparent() {
+        let single = UnifiedAddress::from_pq_transparent_receiver(scheme, *commitment, None, None);
+        out.push(("pq_transparent", single.encode(params)));
     }
     if let Some(s) = ua.sapling() {
         out.push(("sapling", s.encode(params)));
@@ -697,6 +725,46 @@ mod tests {
             single_receiver_for_pool(&ZNetwork::Main, "notanaddress", 3),
             None
         );
+    }
+
+    #[test]
+    fn pq_transparent_ua_surfaces_receivers_and_validation() {
+        use zcash_address::unified::PqScheme;
+        let net = ZNetwork::Test;
+
+        // PQ-only UA (ZIP 316 R2).
+        let pq_only =
+            UnifiedAddress::from_pq_transparent_receiver(PqScheme::Bonsai, [0x11; 32], None, None);
+        let pq_only_str = pq_only.encode(&net);
+        let v = validate(&net, &pq_only_str);
+        assert!(v.is_valid);
+        assert!(!v.is_orchard);
+        assert_eq!(v.receiver_types, vec!["pq_transparent"]);
+        let decoded = decode_on_network(&net, &pq_only_str).unwrap();
+        assert!(is_pq_transparent_only(&decoded));
+        assert_eq!(zcashd_receiver_types_of(&decoded), vec!["pq_transparent"]);
+        let parts = unified_receivers(&net, &pq_only);
+        assert_eq!(parts, vec![("pq_transparent", pq_only_str.clone())]);
+
+        // Orchard + PQ UA (ZIP 316 R2).
+        let orchard_ua = match decode_on_network(&net, TESTNET_ORCHARD_UA).unwrap() {
+            Address::Unified(ua) => *ua,
+            other => panic!("expected unified, got {other:?}"),
+        };
+        let orchard_pq = orchard_ua
+            .with_pq_transparent_receiver(PqScheme::Bonsai, [0x22; 32])
+            .expect("attach PQ receiver to Orchard UA");
+        let orchard_pq_str = orchard_pq.encode(&net);
+        let v2 = validate(&net, &orchard_pq_str);
+        assert!(v2.is_valid);
+        assert!(v2.is_orchard);
+        assert_eq!(v2.receiver_types, vec!["pq_transparent", "orchard"]);
+        let decoded2 = decode_on_network(&net, &orchard_pq_str).unwrap();
+        assert!(!is_pq_transparent_only(&decoded2));
+        let parts2: std::collections::BTreeMap<_, _> =
+            unified_receivers(&net, &orchard_pq).into_iter().collect();
+        assert!(parts2.contains_key("pq_transparent"));
+        assert!(parts2.contains_key("orchard"));
     }
 
     #[test]

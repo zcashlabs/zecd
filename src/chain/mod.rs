@@ -201,9 +201,9 @@ pub enum UnsupportedKind {
 
 /// The operator action line for [`UnsupportedKind::UpstreamNotUpgraded`]: the fix is on the
 /// node, not in zecd. Shared by the actor's refusal and `zecd chain info`.
-pub const NODE_UPGRADE_GUIDANCE: &str = "Upgrade the node to a release that schedules it (e.g. \
-     zebra 8.0.0 or zakura 1.9.3 and later for NU8) and let it re-sync past the activation height; \
-     zecd will not sync a wallet against it until then.";
+pub const NODE_UPGRADE_GUIDANCE: &str = "Upgrade the node to a release that schedules this \
+     upgrade and let it re-sync past the activation height; zecd will not sync a wallet against \
+     it until then.";
 
 /// The network upgrades the upstream reports that this build cannot follow on `params`'s
 /// network. Two checks, one per [`UnsupportedKind`]:
@@ -1213,7 +1213,7 @@ mod tests {
     }
 
     /// On Testnet (where NU8 activates at 4_726_000), a node whose schedule stops at NU7 is
-    /// reported as `UpstreamNotUpgraded` for NU8 — pending below activation and active at/above.
+    /// reported as `UpstreamNotUpgraded` for NU8 - pending below activation and active at/above.
     #[test]
     fn testnet_node_missing_nu8_is_reported() {
         let nu8_id = u32::from(BranchId::Nu8);

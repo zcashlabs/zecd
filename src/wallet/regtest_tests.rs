@@ -550,6 +550,44 @@ fn is_mine_rejects_spliced_unified_address_with_foreign_receiver() {
          (zecd never issues transparent receivers; a transparent-only sender pays the attacker)"
     );
 
+    // Splice D: the victim's *own* Orchard receiver + a foreign *post-quantum transparent*
+    // receiver (valid ZIP 316 R2 address). zecd does not hold PQ transparent keys, so a PQ-paying
+    // sender would pay the attacker while zecd vouched for the address. Must NOT be ismine.
+    let splice_d =
+        UnifiedAddress::from_receivers(mine_shielded.orchard().cloned(), None, None, None, None)
+            .expect("build Orchard-only UA")
+            .with_pq_transparent_receiver(zcash_address::unified::PqScheme::Bonsai, [0x42; 32])
+            .expect("attach PQ transparent receiver")
+            .encode(&net);
+    assert!(
+        !read::is_mine(net, engine_dir, read::AccountScope::Any, &splice_d),
+        "a UA stapling the wallet's Orchard receiver to a PQ-transparent receiver must NOT be \
+         ismine"
+    );
+
+    // A PQ-transparent-only UA is valid on-network, exposes pq_transparent in receiver_types,
+    // and is never ismine.
+    let pq_only = UnifiedAddress::from_pq_transparent_receiver(
+        zcash_address::unified::PqScheme::Bonsai,
+        [0x77; 32],
+        None,
+        None,
+    )
+    .encode(&net);
+    let pq_val = crate::address::validate(&net, &pq_only);
+    assert!(pq_val.is_valid, "PQ-only UA must validate on network");
+    assert_eq!(pq_val.receiver_types, vec!["pq_transparent"]);
+    assert!(
+        !read::is_mine(net, engine_dir, read::AccountScope::Any, &pq_only),
+        "a PQ-only UA must NOT be ismine"
+    );
+    let splice_d_val = crate::address::validate(&net, &splice_d);
+    assert!(splice_d_val.is_valid);
+    assert_eq!(
+        splice_d_val.receiver_types,
+        vec!["pq_transparent", "orchard"]
+    );
+
     // The classifier agrees: both splices are Inconsistent (a foreign receiver mixed in).
     assert!(matches!(
         read::classify_unified_receivers(net, engine_dir, read::AccountScope::Any, &splice_a),

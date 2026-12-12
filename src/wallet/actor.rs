@@ -2370,6 +2370,39 @@ fn select_transparent_inputs(
 /// fully-transparent build path. Returns `Ok(None)` if any recipient has a shielded receiver (so
 /// the caller falls back to the shielded proposal path), or if the request has no payments. A
 /// payment missing an amount is `-8`.
+/// Extract a single legacy transparent receiver if `addr` is a bare transparent address or a
+/// transparent-only Unified Address (ZIP 316 R2 `tu...` with only a legacy P2PKH/P2SH receiver
+/// and no expiry metadata). Rejects PQ-transparent-only UAs and UAs with expiry metadata up front
+/// with `-8` so the transparent builder never bypasses address metadata restrictions.
+fn single_legacy_transparent(addr: &Address) -> Result<Option<TransparentAddress>, RpcError> {
+    if crate::address::has_expiry_metadata(addr) {
+        return Err(RpcError::invalid_parameter(
+            "Unified addresses with expiry metadata are not yet supported by zecd.",
+        ));
+    }
+    if crate::address::is_pq_transparent_only(addr) {
+        return Err(RpcError::invalid_parameter(
+            "Cannot pay a post-quantum-transparent-only unified address: PQ transparent outputs \
+             are not yet supported by zecd.",
+        ));
+    }
+    match addr {
+        Address::Transparent(t) => Ok(Some(*t)),
+        Address::Unified(ua)
+            if !crate::address::has_shielded_receiver(addr)
+                && !ua.has_pq_transparent()
+                && ua.unknown().is_empty() =>
+        {
+            Ok(ua.transparent().copied())
+        }
+        _ => Ok(None),
+    }
+}
+
+/// If every payment in `request` targets a legacy transparent destination (either a bare
+/// transparent address or a legacy-transparent-only Unified Address with no expiry metadata),
+/// return the `(address, amount)` list so the fully-transparent send path can handle it without
+/// touching any shielded pool. Returns `Ok(None)` if any recipient can receive shielded funds.
 fn transparent_only_recipients(
     net: &ZNetwork,
     request: &TransactionRequest,
@@ -2386,16 +2419,16 @@ fn transparent_only_recipients(
             .clone()
             .convert_if_network::<Address>(net.network_type())
             .map_err(|e| RpcError::invalid_parameter(format!("invalid recipient address: {e}")))?;
-        match addr {
-            Address::Transparent(t) => {
+        match single_legacy_transparent(&addr)? {
+            Some(t) => {
                 let amount = payment.amount().ok_or_else(|| {
                     RpcError::invalid_parameter("a send amount is required for each recipient")
                 })?;
                 out.push((t, amount));
             }
-            // Any shielded (or unified, or TEX) recipient means this is not a fully transparent
-            // send; fall back to the shielded proposal path.
-            _ => return Ok(None),
+            // Any shielded (or TEX) recipient means this is not a fully transparent send; fall
+            // back to the shielded proposal path.
+            None => return Ok(None),
         }
     }
     Ok(Some(out))
@@ -6975,14 +7008,7 @@ impl WalletActor {
                     &proposal,
                     None,
                 )
-                .map_err(|e| {
-                    let s = e.to_string();
-                    if s.to_lowercase().contains("insufficient") {
-                        RpcError::insufficient_funds(s)
-                    } else {
-                        RpcError::wallet(s)
-                    }
-                })?;
+                .map_err(classify_wallet_err)?;
                 if txids.len() > 1 {
                     return Err(RpcError::wallet(
                         "multi-transaction proposals are not supported",
@@ -7070,10 +7096,7 @@ impl WalletActor {
                     "Invalid parameter, unknown address format: {e}"
                 ))
             })?;
-        let dest_transparent: Option<TransparentAddress> = match &dest_addr {
-            Address::Transparent(t) => Some(*t),
-            _ => None,
-        };
+        let dest_transparent: Option<TransparentAddress> = single_legacy_transparent(&dest_addr)?;
 
         match source {
             MergeSource::Transparent(addrs) => {
@@ -7371,18 +7394,62 @@ impl WalletActor {
                     || (sapling_n + orchard_family_n + 2 <= tx_size::ZIP218_SHIELDED_BUDGET
                         && sapling_n + 2 <= tx_size::ZIP218_SAPLING_LIMIT);
 
+                let nu8_active =
+                    net.is_nu_active(NetworkUpgrade::Nu8, BlockHeight::from(target_height));
+                let dest_pool: PoolType = match dest_transparent {
+                    Some(_) => PoolType::Transparent,
+                    None => merge_shielded_destination_pool(&dest_addr, ironwood_active)?,
+                };
+
                 if sapling_n + orchard_family_n <= limit
                     && family_fits_action_limit
                     && fits_size_ceiling
                     && fits_zip218
                 {
+                    // Under NU8 (ZIP 219), `propose_send_max_transfer` cannot combine Sapling
+                    // inputs with Orchard/Ironwood inputs, so it builds one proposal per pool
+                    // family and picks whichever delivers higher value. On a mixed-pool self-merge
+                    // into the wallet's own Orchard UA where Orchard-family value exceeds Sapling
+                    // value, that would re-select the single consolidated Ironwood note on every
+                    // subsequent round and burn fees forever without ever draining Sapling (and
+                    // under `FullPrivacy` could pick a rejected cross-pool Sapling proposal even
+                    // when an Orchard-family merge is legal). Fix both by naming a single family
+                    // explicitly whenever both families hold notes under NU8:
+                    // - Sapling destination: Sapling only (ZIP 219 forbids external inputs).
+                    // - FullPrivacy + Orchard/Ironwood destination: Orchard+Ironwood only.
+                    // - Otherwise: drain Sapling first so Round 1 empties Sapling to 0 and Round 2
+                    //   consolidates the Orchard family, guaranteeing termination.
+                    let delegated_pools: Vec<ShieldedPool> = if nu8_active
+                        && sapling_n > 0
+                        && orchard_family_n > 0
+                    {
+                        if dest_pool == PoolType::SAPLING {
+                            vec![ShieldedPool::Sapling]
+                        } else if privacy == SendPrivacy::FullPrivacy
+                            && matches!(
+                                dest_pool,
+                                PoolType::Shielded(ShieldedPool::Orchard | ShieldedPool::Ironwood)
+                            )
+                        {
+                            pools
+                                .iter()
+                                .copied()
+                                .filter(|p| *p != ShieldedPool::Sapling)
+                                .collect()
+                        } else {
+                            vec![ShieldedPool::Sapling]
+                        }
+                    } else {
+                        pools.clone()
+                    };
+
                     // No limit binds: delegate the whole proposal (selection, fee, pool
                     // routing, TEX rejection) to librustzcash's send-max primitive.
                     let proposal = propose_send_max_transfer::<_, _, _, Infallible>(
                         db,
                         &net,
                         account_id,
-                        &pools,
+                        &delegated_pools,
                         &StandardFeeRule::Zip317,
                         to_address.clone(),
                         memo,
@@ -7392,7 +7459,7 @@ impl WalletActor {
                         // zecd does not lock inputs: the single-writer actor serializes sends.
                         None,
                     )
-                    .map_err(classify_wallet_err)?;
+                    .map_err(classify_greedy_err)?;
                     // The input pools are only known now: enforce FullPrivacy's no-cross-pool
                     // rule (and the action-limit backstop) on the built proposal, as `do_send`
                     // does.
@@ -7410,10 +7477,9 @@ impl WalletActor {
                         max_tx_bytes,
                     )?;
                     enforce_zip218_budget(&proposal, &net)?;
-                    // Under NU8 (ZIP 219), `propose_send_max_transfer` splits Sapling vs
-                    // Orchard+Ironwood and selects only one family per call; derive the merged
-                    // and remaining counts from the proposal's actual inputs rather than
-                    // assuming every eligible note was consumed.
+                    // Derive the merged and remaining counts from the proposal's actual inputs
+                    // rather than assuming every eligible note was consumed (under NU8 only one
+                    // pool family is merged per round).
                     let (merging_notes, merging_shielded_value) = proposal
                         .steps()
                         .head
@@ -7425,6 +7491,24 @@ impl WalletActor {
                             (count, value)
                         })
                         .unwrap_or((0, 0));
+                    let remaining_notes = eligible_count.saturating_sub(merging_notes);
+                    // Defensive no-progress guard: if a merge selected only 1 note that is
+                    // already in the destination pool while other notes remain, refuse rather than
+                    // burning fees in a self-merge loop.
+                    if merging_notes == 1 && remaining_notes > 0 {
+                        let single_same_pool = proposal
+                            .steps()
+                            .head
+                            .shielded_inputs()
+                            .map(|si| si.notes().first())
+                            .is_some_and(|n| PoolType::Shielded(n.note().pool()) == dest_pool);
+                        if single_same_pool {
+                            return Err(RpcError::wallet(
+                                "Merge round would re-spend a single note already in the \
+                                 destination pool without consolidating remaining notes.",
+                            ));
+                        }
+                    }
                     Ok(MergePlan {
                         work: MergeWork::NoteProposal(proposal),
                         merging_utxos: 0,
@@ -7433,28 +7517,31 @@ impl WalletActor {
                         merging_shielded_value,
                         remaining_utxos: 0,
                         remaining_transparent_value: 0,
-                        remaining_notes: eligible_count.saturating_sub(merging_notes),
+                        remaining_notes,
                         remaining_shielded_value: eligible_value
                             .saturating_sub(merging_shielded_value),
                     })
                 } else {
-                    let (dest_pool, out_sizes): (PoolType, Vec<usize>) = match dest_transparent {
-                        Some(t) => (PoolType::Transparent, vec![transparent_txout_size(&t)]),
-                        None => (
-                            merge_shielded_destination_pool(&dest_addr, ironwood_active)?,
-                            vec![],
-                        ),
+                    let out_sizes: Vec<usize> = match dest_transparent {
+                        Some(t) => vec![transparent_txout_size(&t)],
+                        None => vec![],
                     };
-                    // A limit binds: manual truncated selection, one pool family per call (the
-                    // family holding more notes), smallest-first within it. Under NU8 (ZIP 219),
-                    // a Sapling destination may only be funded from Sapling inputs.
-                    let nu8_active =
-                        net.is_nu_active(NetworkUpgrade::Nu8, BlockHeight::from(target_height));
+                    // A limit binds: manual truncated selection, one pool family per call.
+                    // Under NU8 (ZIP 219), a Sapling destination may only be funded from Sapling
+                    // inputs, and for mixed-pool merges into Orchard/Ironwood we drain Sapling
+                    // first (unless FullPrivacy requires staying within Orchard+Ironwood) so
+                    // self-merges into Orchard always make progress and terminate.
                     let family_is_sapling = if nu8_active && dest_pool == PoolType::SAPLING {
                         if sapling_n == 0 {
                             return Err(RpcError::invalid_parameter(ZIP219_SAPLING_DEPOSIT_MSG));
                         }
                         true
+                    } else if nu8_active && sapling_n > 0 && orchard_family_n > 0 {
+                        !(privacy == SendPrivacy::FullPrivacy
+                            && matches!(
+                                dest_pool,
+                                PoolType::Shielded(ShieldedPool::Orchard | ShieldedPool::Ironwood)
+                            ))
                     } else {
                         sapling_n >= orchard_family_n
                     };
@@ -8945,12 +9032,15 @@ where
             required: Some(u64::from(*required)),
             ..Default::default()
         })),
-        // ZIP 219 (NU8): Sapling deposits are closed permanently — never suggest retrying.
+        // ZIP 219 (NU8): Sapling deposits are closed permanently - never suggest retrying.
         Error::Proposal(PE::SaplingOutputWithExternalInput)
         | Error::Acceptance(AcceptanceError::SaplingFunding)
         | Error::Builder(builder::Error::SaplingDeposit) => {
             RpcError::invalid_parameter(ZIP219_SAPLING_DEPOSIT_MSG)
         }
+        Error::Proposal(PE::UnsupportedAddressExpiry(_)) => RpcError::invalid_parameter(
+            "Unified addresses with expiry metadata are not yet supported by zecd.",
+        ),
         // ZIP 218's block budget, which the wallet layer checks on every proposal it builds
         // (with the builder's padding) before any input is locked. zecd's own
         // `enforce_zip218_budget` says the same thing for proposals it hand-builds; this is the
@@ -8984,9 +9074,31 @@ where
 }
 
 /// Classify a `propose_transfer` / `create_proposed_transactions` error on the greedy-selector
-/// send path: handles `GreedyInputSelectorError`-specific cases first, then delegates to
-/// [`classify_wallet_err`].
+/// send path: concrete over [`ProposalError`] so `propose_transfer` infers its commitment-tree
+/// error type.
 fn classify_err(e: ProposalError) -> RpcError {
+    classify_greedy_err(e)
+}
+
+/// Generic greedy-selector classifier (also handles `propose_send_max_transfer`, whose
+/// commitment-tree error type is `Infallible`).
+fn classify_greedy_err<D, C, F, Ch, N>(
+    e: zcash_client_backend::data_api::error::Error<
+        D,
+        C,
+        zcash_client_backend::data_api::wallet::input_selection::GreedyInputSelectorError,
+        F,
+        Ch,
+        N,
+    >,
+) -> RpcError
+where
+    D: std::fmt::Display,
+    C: std::fmt::Display,
+    F: std::fmt::Display,
+    Ch: std::fmt::Display,
+    N: std::fmt::Display,
+{
     use zcash_client_backend::data_api::error::Error;
     use zcash_client_backend::data_api::wallet::input_selection::GreedyInputSelectorError;
     if matches!(
@@ -9001,10 +9113,14 @@ fn classify_err(e: ProposalError) -> RpcError {
     classify_wallet_err(e)
 }
 
-/// When a send to a Sapling-only recipient hits `-6 InsufficientFunds` after NU8 activates,
-/// explain ZIP 219's Sapling deposit closure: on an Orchard/Ironwood wallet holding 0 Sapling
-/// notes, the input selector narrows to Sapling-only and reports `0 spendable`, which would
-/// otherwise contradict a non-zero `getbalance`.
+/// When a send hits `-6 InsufficientFunds` after NU8 activates, append a ZIP 219 explanation
+/// where relevant:
+/// - Paying a Sapling-only recipient: Sapling deposits are closed, so only existing Sapling notes
+///   can fund it (Orchard/Ironwood/transparent balances cannot).
+/// - Paying any other recipient from a wallet holding spendable funds in *both* Sapling and
+///   Orchard/Ironwood: NU8 forbids combining Sapling inputs with Orchard/Ironwood inputs in one
+///   transaction, so a payment larger than either family alone fails even when `getbalance` is
+///   sufficient.
 fn append_zip219_sapling_hint(
     db: &WriteDb,
     net: &ZNetwork,
@@ -9012,7 +9128,7 @@ fn append_zip219_sapling_hint(
     pays_sapling: bool,
     mut err: RpcError,
 ) -> RpcError {
-    if !pays_sapling || err.code != codes::RPC_WALLET_INSUFFICIENT_FUNDS {
+    if err.code != codes::RPC_WALLET_INSUFFICIENT_FUNDS {
         return err;
     }
     let Ok(Some(summary)) = db.get_wallet_summary(policy) else {
@@ -9022,11 +9138,30 @@ fn append_zip219_sapling_hint(
     if !net.is_nu_active(NetworkUpgrade::Nu8, target_height) {
         return err;
     }
-    err.message = format!(
-        "{}; under NU8 (ZIP 219), Sapling deposits are closed — only existing Sapling notes can \
-         fund a Sapling-only recipient (Orchard/Ironwood/transparent funds cannot)",
-        err.message
-    );
+    if pays_sapling {
+        err.message = format!(
+            "{}; under NU8 (ZIP 219), Sapling deposits are closed - only existing Sapling notes \
+             can fund a Sapling-only recipient (Orchard/Ironwood/transparent funds cannot)",
+            err.message
+        );
+        return err;
+    }
+    let (mut sapling_spendable, mut orchard_family_spendable) = (0u64, 0u64);
+    for bal in summary.account_balances().values() {
+        sapling_spendable =
+            sapling_spendable.saturating_add(bal.sapling_balance().spendable_value().into_u64());
+        orchard_family_spendable = orchard_family_spendable
+            .saturating_add(bal.orchard_balance().spendable_value().into_u64())
+            .saturating_add(bal.ironwood_balance().spendable_value().into_u64());
+    }
+    if sapling_spendable > 0 && orchard_family_spendable > 0 {
+        err.message = format!(
+            "{}; under NU8 (ZIP 219), a single transaction cannot combine Sapling notes ({} \
+             zatoshis spendable) with Orchard/Ironwood notes ({} zatoshis spendable) - send from \
+             one pool family at a time or consolidate Sapling into Ironwood with z_mergetoaddress",
+            err.message, sapling_spendable, orchard_family_spendable
+        );
+    }
     err
 }
 
@@ -9275,7 +9410,7 @@ mod tests {
         let why = upstream_refusal_message(u);
         assert!(why.contains("NU7") && why.contains("4465026"), "{why}");
         assert!(
-            why.contains("zebra 8.0.0") && why.contains("zakura 1.9.3"),
+            why.contains("Upgrade the node") && why.contains("re-sync past the activation height"),
             "names the node fix: {why}"
         );
 
@@ -10943,5 +11078,48 @@ mod tests {
             "control chars leaked: {:?}",
             e.message
         );
+    }
+
+    #[test]
+    fn single_legacy_transparent_unwraps_p2pkh_ua_and_rejects_expiry_and_pq_only() {
+        use super::{codes, single_legacy_transparent};
+        use zcash_address::unified::PqScheme;
+        use zcash_keys::address::{Address, UnifiedAddress};
+        use zcash_protocol::consensus::BlockHeight;
+        use zcash_transparent::address::TransparentAddress;
+
+        let p2pkh = TransparentAddress::PublicKeyHash([0x33; 20]);
+        assert_eq!(
+            single_legacy_transparent(&Address::Transparent(p2pkh)).unwrap(),
+            Some(p2pkh)
+        );
+
+        // Transparent-only ZIP 316 R2 UA without expiry unwraps to the same legacy t-address.
+        let t_ua = UnifiedAddress::from_receivers(None, None, Some(p2pkh), None, None)
+            .expect("transparent-only UA");
+        assert_eq!(
+            single_legacy_transparent(&Address::Unified(Box::new(t_ua))).unwrap(),
+            Some(p2pkh)
+        );
+
+        // Transparent-only UA with expiry metadata must be refused (-8), never unwrapped.
+        let t_ua_exp = UnifiedAddress::from_receivers(
+            None,
+            None,
+            Some(p2pkh),
+            Some(BlockHeight::from_u32(500)),
+            None,
+        )
+        .expect("transparent-only UA with expiry");
+        let err = single_legacy_transparent(&Address::Unified(Box::new(t_ua_exp))).unwrap_err();
+        assert_eq!(err.code, codes::RPC_INVALID_PARAMETER);
+        assert!(err.message.contains("expiry"), "{err}");
+
+        // PQ-transparent-only UA must be refused (-8).
+        let pq_ua =
+            UnifiedAddress::from_pq_transparent_receiver(PqScheme::Bonsai, [0x44; 32], None, None);
+        let err = single_legacy_transparent(&Address::Unified(Box::new(pq_ua))).unwrap_err();
+        assert_eq!(err.code, codes::RPC_INVALID_PARAMETER);
+        assert!(err.message.contains("PQ transparent"), "{err}");
     }
 }

@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use zecd_regtest_harness::{
-    attach_backend, derive_address_offline, pick_port, regtest_nu8_height, resolve_node_bin,
+    attach_backend, derive_address_offline, pick_port, resolve_node_bin,
     start_funded_chain_live_with_schedule, zecd_bin, RegtestNode, Zebrad, Zecd, ZecdConfig,
     COINBASE_MATURITY, NU6_3_ACTIVATION_HEIGHT, NU8_ACTIVATION_HEIGHT,
 };
@@ -55,6 +55,38 @@ const OP_TIMEOUT: Duration = Duration::from_secs(240);
 /// Serializes tests in this binary because `set_var` mutates process-global activation-height
 /// env vars inherited by spawned `zecd` / `Funder` processes.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Restores `ZECD_REGTEST_NU{63,7,8}_HEIGHT` on drop so test execution order can never leak
+/// one test's activation schedule into another.
+struct RegtestEnvGuard {
+    prev: [(&'static str, Option<String>); 3],
+}
+
+impl RegtestEnvGuard {
+    fn set(nu63: u32, nu7: u32, nu8: u32) -> Self {
+        let keys = [
+            "ZECD_REGTEST_NU63_HEIGHT",
+            "ZECD_REGTEST_NU7_HEIGHT",
+            "ZECD_REGTEST_NU8_HEIGHT",
+        ];
+        let prev = keys.map(|k| (k, std::env::var(k).ok()));
+        std::env::set_var("ZECD_REGTEST_NU63_HEIGHT", nu63.to_string());
+        std::env::set_var("ZECD_REGTEST_NU7_HEIGHT", nu7.to_string());
+        std::env::set_var("ZECD_REGTEST_NU8_HEIGHT", nu8.to_string());
+        Self { prev }
+    }
+}
+
+impl Drop for RegtestEnvGuard {
+    fn drop(&mut self) {
+        for (k, v) in &self.prev {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
 
 async fn zebra_tip(zebrad: &Zebrad) -> u64 {
     zebrad
@@ -98,8 +130,8 @@ async fn await_op_txid(zecd: &Zecd, opid: &str) -> String {
     txid
 }
 
-/// Assert that a `z_sendmany` call is rejected — either synchronously at RPC time or as a failed
-/// async operation — and return the error message for diagnostics.
+/// Assert that a `z_sendmany` call is rejected - either synchronously at RPC time or as a failed
+/// async operation - and return the error message for diagnostics.
 async fn expect_sendmany_rejected(zecd: &Zecd, params: Value, label: &str) -> String {
     match zecd.call("z_sendmany", params).await {
         Err(e) => format!("{e}"),
@@ -162,15 +194,8 @@ async fn regtest_nu8_v7_coinbase_sends_and_rawtx() {
         return;
     };
 
-    let nu8_height = regtest_nu8_height()
-        .filter(|&h| h > NU7_HEIGHT)
-        .unwrap_or(NU8_ACTIVATION_HEIGHT);
-    std::env::set_var(
-        "ZECD_REGTEST_NU63_HEIGHT",
-        NU6_3_ACTIVATION_HEIGHT.to_string(),
-    );
-    std::env::set_var("ZECD_REGTEST_NU7_HEIGHT", NU7_HEIGHT.to_string());
-    std::env::set_var("ZECD_REGTEST_NU8_HEIGHT", nu8_height.to_string());
+    let nu8_height = NU8_ACTIVATION_HEIGHT;
+    let _env_guard = RegtestEnvGuard::set(NU6_3_ACTIVATION_HEIGHT, NU7_HEIGHT, nu8_height);
 
     // 1. Offline-derive the wallet's miner t-address (index 0) and Orchard UA before the chain
     //    exists, so the node mines directly to zecd with no restart.
@@ -535,12 +560,7 @@ async fn regtest_nu8_zip219_sapling_closure_and_drain() {
         return;
     };
 
-    std::env::set_var(
-        "ZECD_REGTEST_NU63_HEIGHT",
-        NU6_3_ACTIVATION_HEIGHT.to_string(),
-    );
-    std::env::set_var("ZECD_REGTEST_NU7_HEIGHT", NU7_HEIGHT.to_string());
-    std::env::set_var("ZECD_REGTEST_NU8_HEIGHT", NU8_LATE_HEIGHT.to_string());
+    let _env_guard = RegtestEnvGuard::set(NU6_3_ACTIVATION_HEIGHT, NU7_HEIGHT, NU8_LATE_HEIGHT);
 
     // 1. Bring up a funded chain with NU8 activating late (height 200), using the built zecd as
     //    funder so both daemons understand NU8 and v7 coinbases once the chain crosses 200.
@@ -587,20 +607,63 @@ async fn regtest_nu8_zip219_sapling_closure_and_drain() {
         .expect("orchard UA string")
         .to_string();
 
-    // 3. Fund zecd's Sapling receiver BEFORE NU8 activates (height < 200).
+    // 2b. Start a second sapling+orchard zecd to test mixed-pool self-merges under NU8:
+    //     it receives 1 ZEC in Sapling and 2 ZEC in Ironwood before NU8 so Ironwood > Sapling,
+    //     reproducing the fee-burn loop if z_mergetoaddress picked by value instead of draining
+    //     Sapling first.
+    let mut mix_cfg = ZecdConfig::new(zebrad.rpc_port, pick_port().expect("pick mix zecd port"));
+    mix_cfg.pools = Some((
+        vec!["sapling".into(), "orchard".into()],
+        vec!["sapling".into(), "orchard".into()],
+    ));
+    mix_cfg.privacy_policy = Some("AllowRevealedAmounts".to_string());
+    let _mix_lwd = attach_backend(&mut mix_cfg, zebrad.rpc_port)
+        .await
+        .expect("attach mix backend");
+    let mix_zecd = Zecd::start(&mix_cfg).await.expect("start mixed-pool zecd");
+    let mix_sapling_ua = mix_zecd
+        .call("getnewaddress", json!(["", "sapling"]))
+        .await
+        .expect("mix getnewaddress sapling")
+        .as_str()
+        .expect("mix sapling UA")
+        .to_string();
+    let mix_orchard_ua = mix_zecd
+        .call("getnewaddress", json!(["", "orchard"]))
+        .await
+        .expect("mix getnewaddress orchard")
+        .as_str()
+        .expect("mix orchard UA")
+        .to_string();
+
+    // 3. Fund zecd's Sapling receiver (and mix_zecd's Sapling 1 ZEC + Ironwood 2 ZEC) BEFORE NU8
+    //    activates (height < 200).
     funder
         .send(&sapling_ua, FUND_ZATOSHIS)
         .await
         .expect("fund zecd Sapling receiver under NU7");
+    zebrad.generate_blocks(2).await.expect("mine block");
+    funder.sync(&zebrad).await.expect("sync funder");
+    funder
+        .send(&mix_sapling_ua, FUND_ZATOSHIS)
+        .await
+        .expect("fund mix_zecd Sapling 1 ZEC under NU7");
+    zebrad.generate_blocks(2).await.expect("mine block");
+    funder.sync(&zebrad).await.expect("sync funder");
+    funder
+        .send(&mix_orchard_ua, FUND_ZATOSHIS * 2)
+        .await
+        .expect("fund mix_zecd Ironwood 2 ZEC under NU7");
     zebrad
         .generate_blocks(6)
         .await
-        .expect("confirm pre-NU8 Sapling funding");
+        .expect("confirm pre-NU8 funding");
     assert!(
         zebra_tip(&zebrad).await < u64::from(NU8_LATE_HEIGHT),
         "Sapling funding must confirm before NU8 activates at {NU8_LATE_HEIGHT}"
     );
     sync_to_tip(&zecd, &zebrad).await;
+    sync_to_tip(&mix_zecd, &zebrad).await;
 
     // Verify zecd holds ONLY a Sapling note and NO Ironwood note prior to NU8.
     let pre_unspent = zecd
@@ -727,4 +790,79 @@ async fn regtest_nu8_zip219_sapling_closure_and_drain() {
         "full 1 ZEC Sapling note minus fee must land in Ironwood (got {total_ironwood_zec} ZEC): \
          {post_unspent}"
     );
+
+    // 7. Mixed-pool self-merge termination regression under NU8:
+    //    `mix_zecd` holds 1 ZEC in Sapling and 2 ZEC in Ironwood. Merging
+    //    `["ANY_SAPLING", "ANY_ORCHARD"]` into its own `mix_orchard_ua` must drain Sapling on
+    //    Round 1 (leaving 1 Ironwood note remaining) and finish consolidating on Round 2
+    //    (`remainingNotes == 0`) rather than repeatedly re-merging the larger Ironwood note.
+    sync_to_tip(&mix_zecd, &zebrad).await;
+    let r1 = mix_zecd
+        .call(
+            "z_mergetoaddress",
+            json!([
+                ["ANY_SAPLING", "ANY_ORCHARD"],
+                mix_orchard_ua,
+                null,
+                null,
+                null,
+                null,
+                "AllowRevealedAmounts"
+            ]),
+        )
+        .await
+        .expect("mixed-pool z_mergetoaddress round 1");
+    assert_eq!(r1["mergingNotes"], json!(1), "round 1 mergingNotes: {r1}");
+    assert_eq!(
+        r1["remainingNotes"],
+        json!(1),
+        "round 1 remainingNotes: {r1}"
+    );
+    let r1_val = r1["mergingShieldedValue"]
+        .as_f64()
+        .expect("round 1 mergingShieldedValue");
+    assert!(
+        (r1_val - 1.0).abs() < 0.01,
+        "round 1 must drain the 1 ZEC Sapling note first, not the 2 ZEC Ironwood note: {r1}"
+    );
+    let r1_opid = r1["opid"].as_str().expect("round 1 opid").to_string();
+    let r1_txid = await_op_txid(&mix_zecd, &r1_opid).await;
+    confirm_tx(&mix_zecd, &zebrad, &r1_txid, 1).await;
+    zebrad.generate_blocks(10).await.expect("mature round 1");
+    sync_to_tip(&mix_zecd, &zebrad).await;
+
+    let mix_after_r1 = mix_zecd
+        .call("listunspent", json!([1]))
+        .await
+        .expect("mix listunspent after r1");
+    let mix_after_r1_arr = mix_after_r1.as_array().expect("array");
+    assert!(
+        !mix_after_r1_arr.iter().any(|u| u["pool"] == "sapling"),
+        "round 1 must leave ZERO Sapling notes: {mix_after_r1}"
+    );
+
+    let r2 = mix_zecd
+        .call(
+            "z_mergetoaddress",
+            json!([
+                ["ANY_SAPLING", "ANY_ORCHARD"],
+                mix_orchard_ua,
+                null,
+                null,
+                null,
+                null,
+                "AllowRevealedAmounts"
+            ]),
+        )
+        .await
+        .expect("mixed-pool z_mergetoaddress round 2");
+    assert_eq!(r2["mergingNotes"], json!(2), "round 2 mergingNotes: {r2}");
+    assert_eq!(
+        r2["remainingNotes"],
+        json!(0),
+        "round 2 must terminate with 0 remainingNotes: {r2}"
+    );
+    let r2_opid = r2["opid"].as_str().expect("round 2 opid").to_string();
+    let r2_txid = await_op_txid(&mix_zecd, &r2_opid).await;
+    confirm_tx(&mix_zecd, &zebrad, &r2_txid, 1).await;
 }

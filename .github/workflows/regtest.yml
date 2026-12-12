@@ -121,12 +121,13 @@ env:
   # ZECD_REGTEST_NU7_HEIGHT, and part of the chain-snapshot cache key. Named without the `ZECD_`
   # prefix so it reaches only the steps that ask for it: `network::regtest()` refuses an NU7
   # height without an NU6.3 one, and not every step sets both.
+  #
+  # NU8 is exercised by `regtest_nu8` (which drives its own explicit schedules: height 16 and
+  # height 200). The shared funded tier does NOT set ZECD_REGTEST_NU8_HEIGHT globally yet because
+  # the pinned 0.9.0-rc2 funder predates NU8/v7 coinbases, and `regtest_sapling` /
+  # `regtest_ironwood_sapling_send` deposit to Sapling past block 138, which ZIP 219 forbids once
+  # NU8 is active.
   REGTEST_NU7_HEIGHT: "12"
-  # The regtest NU8 activation height: above NU7's 12. Used by `regtest_nu8` (the shared funded
-  # tier does NOT set ZECD_REGTEST_NU8_HEIGHT globally yet because the pinned 0.9.0-rc2 funder
-  # predates NU8/v7 coinbases, and `regtest_sapling` / `regtest_ironwood_sapling_send` deposit to
-  # Sapling past block 138, which ZIP 219 forbids once NU8 is active).
-  REGTEST_NU8_HEIGHT: "16"
   # The funding wallet is a *released* zecd, from its own digest-pinned GHCR image. Running a
   # release rather than the build under test keeps the two sides of every funded test independent -
   # a regression on this branch cannot mask itself by being present in both the wallet under test
