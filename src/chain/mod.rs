@@ -201,9 +201,9 @@ pub enum UnsupportedKind {
 
 /// The operator action line for [`UnsupportedKind::UpstreamNotUpgraded`]: the fix is on the
 /// node, not in zecd. Shared by the actor's refusal and `zecd chain info`.
-pub const NODE_UPGRADE_GUIDANCE: &str = "Upgrade the node to a release that schedules it (zebra \
-     7.0.0 or zakura 1.7.0 and later for NU7) and let it re-sync past the activation height; zecd \
-     will not sync a wallet against it until then.";
+pub const NODE_UPGRADE_GUIDANCE: &str = "Upgrade the node to a release that schedules it (e.g. \
+     zebra 8.0.0 or zakura 1.9.3 and later for NU8) and let it re-sync past the activation height; \
+     zecd will not sync a wallet against it until then.";
 
 /// The network upgrades the upstream reports that this build cannot follow on `params`'s
 /// network. Two checks, one per [`UnsupportedKind`]:
@@ -1210,5 +1210,62 @@ mod tests {
                 "must not be retried as a load shed: {other}"
             );
         }
+    }
+
+    /// On Testnet (where NU8 activates at 4_726_000), a node whose schedule stops at NU7 is
+    /// reported as `UpstreamNotUpgraded` for NU8 — pending below activation and active at/above.
+    #[test]
+    fn testnet_node_missing_nu8_is_reported() {
+        let nu8_id = u32::from(BranchId::Nu8);
+        let base_map = map_through(&ZNetwork::Test, NetworkUpgrade::Nu7);
+
+        let before = ServerInfo {
+            tip_height: Some(4_725_000),
+            ..info(base_map.clone(), Some(NU7), Some(NU7))
+        };
+        let got = unsupported_upgrades(&before, &ZNetwork::Test);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].kind, UnsupportedKind::UpstreamNotUpgraded);
+        assert_eq!(got[0].branch_id, nu8_id);
+        assert_eq!(got[0].name, "NU8");
+        assert_eq!(got[0].activation_height, Some(4_726_000));
+        assert!(!got[0].active);
+
+        let at = ServerInfo {
+            tip_height: Some(4_726_000),
+            ..info(base_map, Some(NU7), Some(NU7))
+        };
+        let got = unsupported_upgrades(&at, &ZNetwork::Test);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].kind, UnsupportedKind::UpstreamNotUpgraded);
+        assert_eq!(got[0].branch_id, nu8_id);
+        assert_eq!(got[0].name, "NU8");
+        assert_eq!(got[0].activation_height, Some(4_726_000));
+        assert!(got[0].active);
+    }
+
+    /// Mainnet has no NU8 activation height yet: a healthy Mainnet node omits NU8, while a node
+    /// that schedules NU8 on Mainnet triggers `ActivationHeightMismatch { expected: None }`.
+    #[test]
+    fn mainnet_nu8_unscheduled_flags_upstream_schedule_mismatch() {
+        assert_eq!(ZNetwork::Main.activation_height(NetworkUpgrade::Nu8), None);
+        let nu8_id = u32::from(BranchId::Nu8);
+        let mut map = map_through(&ZNetwork::Main, NetworkUpgrade::Nu7);
+        assert!(
+            unsupported_upgrades(&info(map.clone(), Some(NU7), Some(NU7)), &ZNetwork::Main)
+                .is_empty()
+        );
+
+        map.push(upgrade(nu8_id, "NU8", 4_000_000, UpgradeStatus::Pending));
+        let got = unsupported_upgrades(&info(map, Some(NU7), Some(NU7)), &ZNetwork::Main);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].branch_id, nu8_id);
+        assert_eq!(got[0].name, "NU8");
+        assert_eq!(got[0].activation_height, Some(4_000_000));
+        assert!(!got[0].active);
+        assert_eq!(
+            got[0].kind,
+            UnsupportedKind::ActivationHeightMismatch { expected: None }
+        );
     }
 }

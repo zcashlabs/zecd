@@ -1128,7 +1128,8 @@ pub async fn sync_one_batch<C: ChainSource>(
                 );
             }
             // A coinbase receive also stores its full transaction, so the wallet DB learns
-            // `tx_index = 0` (`put_tx_data` derives it from `Bundle::is_coinbase`). This is what
+            // `tx_index = 0` (`put_tx_data` derives it from `Transaction::is_coinbase`, covering
+            // both legacy coinbase inputs and v7 coinbase bundles). This is what
             // makes librustzcash's 100-block coinbase-maturity clause and `CoinbaseFilter`
             // partition apply to the UTXO - recorded bare, it would count as non-coinbase and be
             // offered for spending while immature. Once per coinbase tx, not per output.
