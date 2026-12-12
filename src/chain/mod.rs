@@ -853,6 +853,7 @@ mod tests {
             nu6_2: h(4),
             nu6_3: h(8),
             nu7: None,
+            nu8: None,
         });
         let i = info(
             vec![
@@ -928,7 +929,7 @@ mod tests {
         );
     }
 
-    /// The live testnet schedule (NU6.3 and NU7 both in force) agrees with this build, and an
+    /// The live testnet schedule (NU6.3, NU7, and NU8) agrees with this build, and an
     /// entry that reports no height is never compared - silence about the schedule is not a
     /// disagreement with it.
     #[test]
@@ -936,6 +937,7 @@ mod tests {
         let nu63 = ZNetwork::Test
             .activation_height(NetworkUpgrade::Nu6_3)
             .expect("testnet schedules NU6.3");
+        let nu8 = u32::from(BranchId::Nu8);
         let i = info(
             vec![
                 upgrade(
@@ -945,9 +947,10 @@ mod tests {
                     UpgradeStatus::Active,
                 ),
                 upgrade(NU7, "NU7", 4_465_026, UpgradeStatus::Active),
+                upgrade(nu8, "NU8", 4_726_000, UpgradeStatus::Active),
             ],
-            Some(NU7),
-            Some(NU7),
+            Some(nu8),
+            Some(nu8),
         );
         assert!(unsupported_upgrades(&i, &ZNetwork::Test).is_empty());
 
@@ -1002,12 +1005,17 @@ mod tests {
             )
         };
         let got = unsupported_upgrades(&i, &ZNetwork::Test);
-        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got.len(), 2, "{got:?}");
         assert_eq!(got[0].kind, UnsupportedKind::UpstreamNotUpgraded);
         assert_eq!(got[0].branch_id, NU7);
         assert_eq!(got[0].name, "NU7");
         assert_eq!(got[0].activation_height, Some(4_465_026));
         assert!(got[0].active);
+        assert_eq!(got[1].kind, UnsupportedKind::UpstreamNotUpgraded);
+        assert_eq!(got[1].branch_id, u32::from(BranchId::Nu8));
+        assert_eq!(got[1].name, "NU8");
+        assert_eq!(got[1].activation_height, Some(4_726_000));
+        assert!(!got[1].active);
     }
 
     /// The same node before activation - zebra 6.x on mainnet ahead of block 3,543,405 - is the
