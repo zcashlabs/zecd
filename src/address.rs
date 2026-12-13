@@ -254,15 +254,24 @@ pub fn unified_receivers<P: Parameters>(
         };
         out.push((kind, t.encode(params)));
     }
+    let expiry_height = ua.expiry_height();
+    let expiry_time = ua.expiry_time();
     if let Some((scheme, commitment)) = ua.pq_transparent() {
-        let single = UnifiedAddress::from_pq_transparent_receiver(scheme, *commitment, None, None);
+        let single = UnifiedAddress::from_pq_transparent_receiver(
+            scheme,
+            *commitment,
+            expiry_height,
+            expiry_time,
+        );
         out.push(("pq_transparent", single.encode(params)));
     }
     if let Some(s) = ua.sapling() {
         out.push(("sapling", s.encode(params)));
     }
     if let Some(o) = ua.orchard() {
-        if let Some(single) = UnifiedAddress::from_receivers(Some(*o), None, None, None, None) {
+        if let Some(single) =
+            UnifiedAddress::from_receivers(Some(*o), None, None, expiry_height, expiry_time)
+        {
             out.push(("orchard", single.encode(params)));
         }
     }
@@ -752,6 +761,7 @@ mod tests {
             other => panic!("expected unified, got {other:?}"),
         };
         let orchard_pq = orchard_ua
+            .clone()
             .with_pq_transparent_receiver(PqScheme::Bonsai, [0x22; 32])
             .expect("attach PQ receiver to Orchard UA");
         let orchard_pq_str = orchard_pq.encode(&net);
@@ -765,6 +775,33 @@ mod tests {
             unified_receivers(&net, &orchard_pq).into_iter().collect();
         assert!(parts2.contains_key("pq_transparent"));
         assert!(parts2.contains_key("orchard"));
+
+        // Expiry metadata on a ZIP 316 R2 UA is preserved on extracted UA-encoded receivers so
+        // callers cannot silently strip payment expiry via z_listunifiedreceivers.
+        let exp_height = zcash_protocol::consensus::BlockHeight::from_u32(5_000_000);
+        let pq_exp = UnifiedAddress::from_pq_transparent_receiver(
+            PqScheme::Bonsai,
+            [0x33; 32],
+            Some(exp_height),
+            None,
+        );
+        let pq_exp_parts = unified_receivers(&net, &pq_exp);
+        assert_eq!(pq_exp_parts.len(), 1);
+        let pq_exp_decoded = decode_on_network(&net, &pq_exp_parts[0].1).unwrap();
+        assert!(has_expiry_metadata(&pq_exp_decoded));
+
+        let orchard_exp = UnifiedAddress::from_receivers(
+            orchard_ua.orchard().copied(),
+            None,
+            None,
+            Some(exp_height),
+            None,
+        )
+        .expect("Orchard UA with expiry");
+        let orchard_exp_parts = unified_receivers(&net, &orchard_exp);
+        assert_eq!(orchard_exp_parts.len(), 1);
+        let orchard_exp_decoded = decode_on_network(&net, &orchard_exp_parts[0].1).unwrap();
+        assert!(has_expiry_metadata(&orchard_exp_decoded));
     }
 
     #[test]

@@ -1010,9 +1010,11 @@ pub(crate) fn z_validateaddress(
 /// `display_address`), so a consumer holding a multi-receiver address it handed out needs
 /// exactly these strings to match a history entry back to it - and had no way to get them from
 /// zecd, short of implementing ZIP 316 parsing itself. Pure and key-free: any valid unified
-/// address on this network is taken apart, owned or not, so an integrator can also use it on
-/// addresses it is about to pay. An undecodable or wrong-network address is `-5`; a valid
-/// address of another kind is `-8`, since a bare address is already its one receiver.
+/// address on this network is taken apart, owned or not. UA-encoded receivers (`orchard`,
+/// `pq_transparent`) preserve any ZIP 316 R2 expiry metadata from the input address; bare
+/// encodings (`p2pkh`, `p2sh`, `sapling`) cannot carry UA-level expiry metadata. An undecodable or
+/// wrong-network address is `-5`; a valid address of another kind is `-8`, since a bare address is
+/// already its one receiver.
 pub(crate) fn z_listunifiedreceivers(
     state: &AppState,
     wallet: Option<&str>,

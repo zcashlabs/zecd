@@ -2370,6 +2370,27 @@ fn select_transparent_inputs(
 /// fully-transparent build path. Returns `Ok(None)` if any recipient has a shielded receiver (so
 /// the caller falls back to the shielded proposal path), or if the request has no payments. A
 /// payment missing an amount is `-8`.
+/// Defensive no-progress guard shared by both the delegated and manual `z_mergetoaddress` paths:
+/// if a merge round selected only 1 note that is already in `dest_pool` while other eligible notes
+/// remain unmerged, refuse rather than burning fees in a self-merge loop.
+fn guard_merge_no_progress(
+    merging_notes: u64,
+    remaining_notes: u64,
+    single_pool: Option<ShieldedPool>,
+    dest_pool: PoolType,
+) -> Result<(), RpcError> {
+    if merging_notes == 1
+        && remaining_notes > 0
+        && single_pool.is_some_and(|p| PoolType::Shielded(p) == dest_pool)
+    {
+        return Err(RpcError::wallet(
+            "Merge round would re-spend a single note already in the destination pool without \
+             consolidating remaining notes.",
+        ));
+    }
+    Ok(())
+}
+
 /// Extract a single legacy transparent receiver if `addr` is a bare transparent address or a
 /// transparent-only Unified Address (ZIP 316 R2 `tu...` with only a legacy P2PKH/P2SH receiver
 /// and no expiry metadata). Rejects PQ-transparent-only UAs and UAs with expiry metadata up front
@@ -7492,23 +7513,17 @@ impl WalletActor {
                         })
                         .unwrap_or((0, 0));
                     let remaining_notes = eligible_count.saturating_sub(merging_notes);
-                    // Defensive no-progress guard: if a merge selected only 1 note that is
-                    // already in the destination pool while other notes remain, refuse rather than
-                    // burning fees in a self-merge loop.
-                    if merging_notes == 1 && remaining_notes > 0 {
-                        let single_same_pool = proposal
-                            .steps()
-                            .head
-                            .shielded_inputs()
-                            .map(|si| si.notes().first())
-                            .is_some_and(|n| PoolType::Shielded(n.note().pool()) == dest_pool);
-                        if single_same_pool {
-                            return Err(RpcError::wallet(
-                                "Merge round would re-spend a single note already in the \
-                                 destination pool without consolidating remaining notes.",
-                            ));
-                        }
-                    }
+                    let single_pool = proposal
+                        .steps()
+                        .head
+                        .shielded_inputs()
+                        .map(|si| si.notes().first().note().pool());
+                    guard_merge_no_progress(
+                        merging_notes,
+                        remaining_notes,
+                        single_pool,
+                        dest_pool,
+                    )?;
                     Ok(MergePlan {
                         work: MergeWork::NoteProposal(proposal),
                         merging_utxos: 0,
@@ -7650,6 +7665,14 @@ impl WalletActor {
                         fam.pop();
                     };
                     let merging_count = fam.len() as u64;
+                    let remaining_notes = eligible_count.saturating_sub(merging_count);
+                    let single_pool = fam.first().map(|n| n.note().pool());
+                    guard_merge_no_progress(
+                        merging_count,
+                        remaining_notes,
+                        single_pool,
+                        dest_pool,
+                    )?;
                     let merging_value: u64 = fam.iter().map(|n| u64::from(n.note().value())).sum();
                     let fee = StandardFeeRule::Zip317
                         .fee_required(
@@ -7734,7 +7757,7 @@ impl WalletActor {
                         merging_shielded_value: merging_value,
                         remaining_utxos: 0,
                         remaining_transparent_value: 0,
-                        remaining_notes: eligible_count.saturating_sub(merging_count),
+                        remaining_notes,
                         remaining_shielded_value: eligible_value.saturating_sub(merging_value),
                     })
                 }
@@ -11121,5 +11144,33 @@ mod tests {
         let err = single_legacy_transparent(&Address::Unified(Box::new(pq_ua))).unwrap_err();
         assert_eq!(err.code, codes::RPC_INVALID_PARAMETER);
         assert!(err.message.contains("PQ transparent"), "{err}");
+    }
+
+    #[test]
+    fn guard_merge_no_progress_rejects_single_same_pool_with_remaining() {
+        use super::guard_merge_no_progress;
+        use zcash_protocol::{PoolType, ShieldedPool};
+
+        // 1 Sapling note -> Sapling dest while Orchard notes remain (e.g. shielded_limit=1): refuse.
+        assert!(
+            guard_merge_no_progress(1, 2, Some(ShieldedPool::Sapling), PoolType::SAPLING).is_err()
+        );
+        // 1 Ironwood note -> Ironwood dest while Sapling notes remain: refuse.
+        assert!(
+            guard_merge_no_progress(1, 1, Some(ShieldedPool::Ironwood), PoolType::IRONWOOD)
+                .is_err()
+        );
+        // Cross-pool drain (1 Sapling -> Ironwood with remaining) makes progress: allow.
+        assert!(
+            guard_merge_no_progress(1, 1, Some(ShieldedPool::Sapling), PoolType::IRONWOOD).is_ok()
+        );
+        // Consolidating 2 notes in the same pool makes progress: allow.
+        assert!(
+            guard_merge_no_progress(2, 1, Some(ShieldedPool::Ironwood), PoolType::IRONWOOD).is_ok()
+        );
+        // Final 1-note sweep (remaining == 0): allow.
+        assert!(
+            guard_merge_no_progress(1, 0, Some(ShieldedPool::Sapling), PoolType::SAPLING).is_ok()
+        );
     }
 }
