@@ -5,6 +5,51 @@ All notable changes to zecd are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com), and this
 project adheres to [Semantic Versioning](https://semver.org).
 
+## [0.11.0-rc.1] - Unreleased
+
+NU8 readiness on the Zakura Common 7.0 / wallet-libraries 0.2 generation (Testnet NU8 active at
+height 4,726,000; Mainnet NU8 unscheduled until finalized upstream).
+
+**Read before deploying.**
+- The wallet database gains five one-way `pq_transparent_*` migrations on first start, which
+  0.10.0 does not know: a data directory opened once by this release does not open under 0.10.0
+  again. Copy the wallet directory first if you might need to go back.
+- ZIP 219 closes new Sapling deposits once NU8 activates: sends and merges from Orchard, Ironwood,
+  or transparent funds to a Sapling-only destination fail with `-8`, and a single transaction cannot
+  combine Sapling inputs with Orchard/Ironwood/transparent inputs. Existing Sapling notes can still
+  drain to Ironwood or transparent addresses.
+
+### Added
+- **NU8 consensus support:** `NetworkUpgrade::Nu8` (`0x42e13092`, Testnet `4,726,000`, Mainnet
+  unscheduled), ZIP 204 peer protocol versions (`170210` mainnet / `170200` testnet), and
+  `ZECD_REGTEST_NU8_HEIGHT` for regtest chains.
+- **v7 transaction decoding in `getrawtransaction`:** renders `coinbase`, `pqvin`, `pqvout`, and
+  `valuePoolDeltas` fields for ZIP 248 v7 transactions and v7 coinbases.
+- **NU8 regtest e2e suite (`regtest_nu8`):** tests v7 coinbases, `z_shieldcoinbase`, v6 sends
+  under NU8, ZIP 219 Sapling closure/drain, and mixed-pool `z_mergetoaddress` against Zebra
+  `8.0.0-rc.1` and Zakura `1.9.3`.
+
+### Changed
+- **Zakura 7.0 / wallet-libraries 0.2 stack:** temporarily pinned to exact matching git revisions
+  until `zakura-client-backend` / `zakura-client-sqlite` / `zakura-pczt` publish matching crates.io
+  releases.
+- **PQ-transparent and transparent-only Unified Addresses:** `is_mine` rejects UAs containing PQ
+  transparent or unknown receivers; `validateaddress` / `z_validateaddress` /
+  `z_listunifiedreceivers` surface `pq_transparent`; legacy transparent-only UAs (`tu...` without
+  expiry metadata) route consistently through the transparent send/merge paths, while PQ-only and
+  expiry-bearing UAs are refused with `-8`.
+
+### Fixed
+- **v7 coinbase classification on Zebra/Zakura backends:** uses `tx.is_coinbase()` instead of
+  `bundle.is_coinbase()` so v7 coinbase UTXOs record `tx_index = 0` for maturity and
+  `z_shieldcoinbase`.
+- **NU8 ZIP-317 transparent input fees:** delegates `select_transparent_inputs`,
+  `merge_transparent_fee`, and `z_mergetoaddress` `t->z` to `StandardFeeRule::Zip317` with
+  `InputSize::for_legacy_spend_at` (152 B / 160 B per action under NU8).
+- **NU8 mixed-pool `z_mergetoaddress`:** drains Sapling first on mixed-family merges into Orchard
+  (preventing repeated self-merge fee-burn loops), respects `FullPrivacy`, validates hand-built
+  proposals synchronously, and reports accurate `merging*` / `remaining*` counts.
+
 ## [0.10.0] - 2026-11-24
 
 The 0.10.0 line, released as `0.10.0-rc1`. Everything below is relative to 0.9.0; the

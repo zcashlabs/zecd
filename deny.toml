@@ -33,6 +33,11 @@ ignore = [
     # one copy, and every zakura-client-sqlite release requires rusqlite ^0.37. Drop
     # this with that bump.
     { id = "RUSTSEC-2026-0459", reason = "SQLite WAL page-size disclosure: needs a crafted db + -wal pair, and zecd opens only files it creates in its own datadir; fix blocked on zakura-client-sqlite" },
+    # curve25519-dalek 4.1.3 AVX-512 scalar multiplication bug (only affects Edwards/Ristretto
+    # points on the AVX-512 backend, which 4.1.3 only enables on nightly). Reached only via
+    # age -> x25519-dalek 2.0.1 (^4): the advisory states x-only multiplication in x25519-dalek is
+    # unaffected, and zecd builds on stable. Drop once x25519-dalek allows a patched release.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 AVX-512 bug: reached only via age -> x25519-dalek (x-only unaffected, and 4.1.3 only enables AVX-512 on nightly while zecd builds on stable)" },
 ]
 
 [licenses]
@@ -63,6 +68,11 @@ wildcards = "deny"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# No git sources: the whole librustzcash/ironwood set (including shardtree +
-# incrementalmerkletree) now resolves from crates.io, so there is no `allow-git`
-# exception to carry. Re-add one only if a dependency ever needs a git pin again.
+# Temporary allowlist for the NU8 Zakura Common + wallet-libraries git pins until
+# `zakura-client-backend` / `zakura-client-sqlite` / `zakura-pczt` publish matching
+# crates.io releases on the 0.2.0 / 7.0.0 generation. Remove both once switched back
+# to crates.io releases.
+allow-git = [
+    "https://github.com/zakura-core/common",
+    "https://github.com/zakura-core/wallet-libraries",
+]
