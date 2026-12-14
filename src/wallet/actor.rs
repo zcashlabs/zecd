@@ -2371,15 +2371,18 @@ fn select_transparent_inputs(
 /// the caller falls back to the shielded proposal path), or if the request has no payments. A
 /// payment missing an amount is `-8`.
 /// Defensive no-progress guard shared by both the delegated and manual `z_mergetoaddress` paths:
-/// if a merge round selected only 1 note that is already in `dest_pool` while other eligible notes
-/// remain unmerged, refuse rather than burning fees in a self-merge loop.
+/// if a **self-merge** (`dest_is_mine`) selected only 1 note that is already in `dest_pool` while
+/// other eligible notes remain unmerged, refuse rather than burning fees in a self-merge loop.
+/// External sweeps (`!dest_is_mine`) remove the note from our wallet and always make progress.
 fn guard_merge_no_progress(
+    dest_is_mine: bool,
     merging_notes: u64,
     remaining_notes: u64,
     single_pool: Option<ShieldedPool>,
     dest_pool: PoolType,
 ) -> Result<(), RpcError> {
-    if merging_notes == 1
+    if dest_is_mine
+        && merging_notes == 1
         && remaining_notes > 0
         && single_pool.is_some_and(|p| PoolType::Shielded(p) == dest_pool)
     {
@@ -7095,6 +7098,8 @@ impl WalletActor {
         let policy = self.confirmations_policy;
         let orchard_action_limit = self.spend_limits.orchard_action_limit();
         let max_tx_bytes = self.spend_limits.max_tx_bytes();
+        let engine_dir = self.engine_dir.clone();
+        let scope = self.scope();
         let db = &mut self.db_data;
 
         let (target_height, anchor_height) = db
@@ -7356,7 +7361,9 @@ impl WalletActor {
                     )
                     .map_err(RpcError::database_internal)?;
                 let sapling_n = notes.sapling().len();
-                let orchard_family_n = notes.orchard().len() + notes.ironwood().len();
+                let orchard_n = notes.orchard().len();
+                let ironwood_n = notes.ironwood().len();
+                let orchard_family_n = orchard_n + ironwood_n;
                 let eligible_count = (sapling_n + orchard_family_n) as u64;
                 let eligible_value = u64::from(
                     notes
@@ -7421,45 +7428,50 @@ impl WalletActor {
                     Some(_) => PoolType::Transparent,
                     None => merge_shielded_destination_pool(&dest_addr, ironwood_active)?,
                 };
+                let dest_is_mine =
+                    super::read::is_mine(net, &engine_dir, scope, &to_address.encode());
+                // Under `FullPrivacy`, Orchard and Ironwood are distinct value pools (crossing
+                // between them leaks the amount via `valueBalance`). When merging into a shielded
+                // destination pool `dp` that holds spendable notes in `pools`, narrow selection
+                // strictly to `dp` so legacy Orchard V2 notes cannot poison a legal Ironwood-only
+                // consolidation (and vice versa).
+                let full_privacy_pool: Option<ShieldedPool> = if privacy == SendPrivacy::FullPrivacy
+                {
+                    match dest_pool {
+                        PoolType::Shielded(dp)
+                            if pools.contains(&dp)
+                                && match dp {
+                                    ShieldedPool::Sapling => sapling_n > 0,
+                                    ShieldedPool::Orchard => orchard_n > 0,
+                                    ShieldedPool::Ironwood => ironwood_n > 0,
+                                } =>
+                        {
+                            Some(dp)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
 
                 if sapling_n + orchard_family_n <= limit
                     && family_fits_action_limit
                     && fits_size_ceiling
                     && fits_zip218
                 {
-                    // Under NU8 (ZIP 219), `propose_send_max_transfer` cannot combine Sapling
-                    // inputs with Orchard/Ironwood inputs, so it builds one proposal per pool
-                    // family and picks whichever delivers higher value. On a mixed-pool self-merge
-                    // into the wallet's own Orchard UA where Orchard-family value exceeds Sapling
-                    // value, that would re-select the single consolidated Ironwood note on every
-                    // subsequent round and burn fees forever without ever draining Sapling (and
-                    // under `FullPrivacy` could pick a rejected cross-pool Sapling proposal even
-                    // when an Orchard-family merge is legal). Fix both by naming a single family
-                    // explicitly whenever both families hold notes under NU8:
-                    // - Sapling destination: Sapling only (ZIP 219 forbids external inputs).
-                    // - FullPrivacy + Orchard/Ironwood destination: Orchard+Ironwood only.
-                    // - Otherwise: drain Sapling first so Round 1 empties Sapling to 0 and Round 2
-                    //   consolidates the Orchard family, guaranteeing termination.
-                    let delegated_pools: Vec<ShieldedPool> = if nu8_active
-                        && sapling_n > 0
-                        && orchard_family_n > 0
-                    {
-                        if dest_pool == PoolType::SAPLING {
-                            vec![ShieldedPool::Sapling]
-                        } else if privacy == SendPrivacy::FullPrivacy
-                            && matches!(
-                                dest_pool,
-                                PoolType::Shielded(ShieldedPool::Orchard | ShieldedPool::Ironwood)
-                            )
-                        {
-                            pools
-                                .iter()
-                                .copied()
-                                .filter(|p| *p != ShieldedPool::Sapling)
-                                .collect()
-                        } else {
-                            vec![ShieldedPool::Sapling]
-                        }
+                    // Under `FullPrivacy` with notes in `dest_pool`, restrict strictly to that
+                    // single pool. Otherwise, under NU8 (ZIP 219), `propose_send_max_transfer`
+                    // cannot combine Sapling inputs with Orchard/Ironwood inputs, so it builds one
+                    // proposal per pool family and picks whichever delivers higher value. On a
+                    // mixed-pool self-merge into the wallet's own Orchard UA where Orchard-family
+                    // value exceeds Sapling value, that would re-select the single consolidated
+                    // Ironwood note on every subsequent round and burn fees forever without ever
+                    // draining Sapling. Name Sapling explicitly when both families hold notes so
+                    // Round 1 empties Sapling to 0 and Round 2 consolidates the Orchard family.
+                    let delegated_pools: Vec<ShieldedPool> = if let Some(dp) = full_privacy_pool {
+                        vec![dp]
+                    } else if nu8_active && sapling_n > 0 && orchard_family_n > 0 {
+                        vec![ShieldedPool::Sapling]
                     } else {
                         pools.clone()
                     };
@@ -7519,6 +7531,7 @@ impl WalletActor {
                         .shielded_inputs()
                         .map(|si| si.notes().first().note().pool());
                     guard_merge_no_progress(
+                        dest_is_mine,
                         merging_notes,
                         remaining_notes,
                         single_pool,
@@ -7541,22 +7554,20 @@ impl WalletActor {
                         Some(t) => vec![transparent_txout_size(&t)],
                         None => vec![],
                     };
-                    // A limit binds: manual truncated selection, one pool family per call.
-                    // Under NU8 (ZIP 219), a Sapling destination may only be funded from Sapling
-                    // inputs, and for mixed-pool merges into Orchard/Ironwood we drain Sapling
-                    // first (unless FullPrivacy requires staying within Orchard+Ironwood) so
-                    // self-merges into Orchard always make progress and terminate.
-                    let family_is_sapling = if nu8_active && dest_pool == PoolType::SAPLING {
+                    // A limit binds: manual truncated selection, one pool family per call (or the
+                    // exact destination pool under `FullPrivacy` so Orchard V2 notes do not mix
+                    // into an Ironwood merge). Under NU8 (ZIP 219), a Sapling destination may only
+                    // be funded from Sapling inputs, and for non-FullPrivacy mixed-pool merges we
+                    // drain Sapling first so self-merges into Orchard always terminate.
+                    let family_is_sapling = if let Some(dp) = full_privacy_pool {
+                        dp == ShieldedPool::Sapling
+                    } else if nu8_active && dest_pool == PoolType::SAPLING {
                         if sapling_n == 0 {
                             return Err(RpcError::invalid_parameter(ZIP219_SAPLING_DEPOSIT_MSG));
                         }
                         true
                     } else if nu8_active && sapling_n > 0 && orchard_family_n > 0 {
-                        !(privacy == SendPrivacy::FullPrivacy
-                            && matches!(
-                                dest_pool,
-                                PoolType::Shielded(ShieldedPool::Orchard | ShieldedPool::Ironwood)
-                            ))
+                        true
                     } else {
                         sapling_n >= orchard_family_n
                     };
@@ -7586,11 +7597,15 @@ impl WalletActor {
                         .into_vec(&RetainAllNotes)
                         .into_iter()
                         .filter(|n| {
-                            let orchard_family = matches!(
-                                n.note().pool(),
-                                ShieldedPool::Orchard | ShieldedPool::Ironwood
-                            );
-                            family_is_sapling != orchard_family
+                            if let Some(dp) = full_privacy_pool {
+                                n.note().pool() == dp
+                            } else {
+                                let orchard_family = matches!(
+                                    n.note().pool(),
+                                    ShieldedPool::Orchard | ShieldedPool::Ironwood
+                                );
+                                family_is_sapling != orchard_family
+                            }
                         })
                         .collect();
                     fam.sort_by_key(|n| u64::from(n.note().value()));
@@ -7668,6 +7683,7 @@ impl WalletActor {
                     let remaining_notes = eligible_count.saturating_sub(merging_count);
                     let single_pool = fam.first().map(|n| n.note().pool());
                     guard_merge_no_progress(
+                        dest_is_mine,
                         merging_count,
                         remaining_notes,
                         single_pool,
@@ -11151,26 +11167,59 @@ mod tests {
         use super::guard_merge_no_progress;
         use zcash_protocol::{PoolType, ShieldedPool};
 
-        // 1 Sapling note -> Sapling dest while Orchard notes remain (e.g. shielded_limit=1): refuse.
-        assert!(
-            guard_merge_no_progress(1, 2, Some(ShieldedPool::Sapling), PoolType::SAPLING).is_err()
-        );
-        // 1 Ironwood note -> Ironwood dest while Sapling notes remain: refuse.
-        assert!(
-            guard_merge_no_progress(1, 1, Some(ShieldedPool::Ironwood), PoolType::IRONWOOD)
-                .is_err()
-        );
-        // Cross-pool drain (1 Sapling -> Ironwood with remaining) makes progress: allow.
-        assert!(
-            guard_merge_no_progress(1, 1, Some(ShieldedPool::Sapling), PoolType::IRONWOOD).is_ok()
-        );
+        // Self-merge: 1 Sapling note -> own Sapling dest while Orchard notes remain: refuse.
+        assert!(guard_merge_no_progress(
+            true,
+            1,
+            2,
+            Some(ShieldedPool::Sapling),
+            PoolType::SAPLING
+        )
+        .is_err());
+        // Self-merge: 1 Ironwood note -> own Ironwood dest while Sapling notes remain: refuse.
+        assert!(guard_merge_no_progress(
+            true,
+            1,
+            1,
+            Some(ShieldedPool::Ironwood),
+            PoolType::IRONWOOD
+        )
+        .is_err());
+        // External sweep (dest_is_mine == false): removes the note from our wallet -> allow!
+        assert!(guard_merge_no_progress(
+            false,
+            1,
+            2,
+            Some(ShieldedPool::Sapling),
+            PoolType::SAPLING
+        )
+        .is_ok());
+        // Cross-pool self-merge (1 Sapling -> Ironwood with remaining) makes progress: allow.
+        assert!(guard_merge_no_progress(
+            true,
+            1,
+            1,
+            Some(ShieldedPool::Sapling),
+            PoolType::IRONWOOD
+        )
+        .is_ok());
         // Consolidating 2 notes in the same pool makes progress: allow.
-        assert!(
-            guard_merge_no_progress(2, 1, Some(ShieldedPool::Ironwood), PoolType::IRONWOOD).is_ok()
-        );
+        assert!(guard_merge_no_progress(
+            true,
+            2,
+            1,
+            Some(ShieldedPool::Ironwood),
+            PoolType::IRONWOOD
+        )
+        .is_ok());
         // Final 1-note sweep (remaining == 0): allow.
-        assert!(
-            guard_merge_no_progress(1, 0, Some(ShieldedPool::Sapling), PoolType::SAPLING).is_ok()
-        );
+        assert!(guard_merge_no_progress(
+            true,
+            1,
+            0,
+            Some(ShieldedPool::Sapling),
+            PoolType::SAPLING
+        )
+        .is_ok());
     }
 }
